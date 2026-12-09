@@ -30,7 +30,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if window == nil {
             let tabs = NSTabViewController()
             tabs.tabStyle = .toolbar
-            tabs.transitionOptions = [.crossfade]
+            // No crossfade: on macOS 26 a tab switch animated while the window is inactive can leave a
+            // second, blurred toolbar band over the top of the new page.
+            tabs.transitionOptions = []
             tabs.canPropagateSelectedChildViewControllerTitle = false // keep "Paneless" as window title
             tabs.addTabViewItem(page(GeneralTab(), title: "General", symbol: "gearshape"))
             tabs.addTabViewItem(page(SnappingTab(), title: "Snapping", symbol: "rectangle.split.2x1"))
@@ -321,8 +323,21 @@ struct AltTabTab: View {
                     ForEach(AppSettings.AltTabTrigger.allCases) { Text($0.title).tag($0) }
                 }
                 .disabled(!settings.altTabEnabled)
+                Picker("Layout", selection: $settings.altTabLayout) {
+                    ForEach(AppSettings.AltTabLayout.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .disabled(!settings.altTabEnabled)
+                // Sample windows in the chosen layout; follows the preview and icon size sliders below.
+                AltTabLayoutPreview(layout: settings.altTabLayout, tileWidth: CGFloat(settings.thumbnailWidth),
+                                    iconSize: CGFloat(settings.iconSize))
+                    .padding(.vertical, 4)
+                    .opacity(settings.altTabEnabled ? 1 : 0.45)
             } footer: {
-                FooterNote("Hold the modifier and press Tab to cycle through all open windows. Add ⇧ to go backwards, use the arrow keys or the mouse to pick a window, release the modifier to switch, Esc to cancel.")
+                VStack(spacing: 6) {
+                    FooterNote("Hold the modifier and press Tab to cycle through all open windows. Add ⇧ to go backwards, use the arrow keys or the mouse to pick a window, release the modifier to switch, Esc to cancel.")
+                    FooterNote("\(settings.altTabLayout.title): \(settings.altTabLayout.summary)")
+                }
             }
 
             Section {

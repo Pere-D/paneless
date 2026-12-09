@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Alt-Tab layouts:** choose how the switcher arranges your windows in Settings → Alt-Tab → Layout. The classic grid stays the default
+- **App groups:** every app in its own frame with its windows; ← → move between windows, ↑ ↓ jump to the next app
+- **App tabs:** one tab per app with a stack preview, the open app's windows in a drawer below; ← → switch apps, ↑ ↓ switch windows, hover a tab to open it
+- **App rows:** one row per app with a filmstrip of its windows; ↑ ↓ switch apps, ← → switch windows
+- In the grouped layouts, Tab / ⇧Tab still go through all windows, and clicking an app's frame or name selects its first window without switching yet
+- **Live preview** of the chosen layout in Settings → Alt-Tab, with sample windows; it follows the preview and icon size sliders
+- The switcher always fits on the screen: with many windows (or large previews) the previews get smaller, like on Windows; only very long lists scroll, keeping the selection in view
+- Evenly filled lines in every layout (e.g. 6 + 5 previews instead of 9 + 2). In App groups a big app wraps its previews inside its frame instead of taking a whole line, frames line up at the top and the header has the same height at every icon size
+- **App tabs:** with many apps the tabs get narrower; if they still don't fit, the bar scrolls by whole tabs and fades out at the edges
+
 ## 0.3.0 (2026-12-08)
 
 - **Window menu on the green button:** hover the green button of any window for a menu like macOS' own (Move & Resize, Fill & Arrange, Full Screen), extended with quarters, thirds, center, Snap Layouts with Snap Assist and Move to Next Display (Settings → Snapping)

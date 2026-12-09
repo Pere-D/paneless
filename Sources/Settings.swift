@@ -49,6 +49,31 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    /// How the Alt-Tab switcher arranges the windows.
+    enum AltTabLayout: String, CaseIterable, Identifiable {
+        case grid, groups, tabs, rows
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .grid: return "Grid (classic)"
+            case .groups: return "App groups"
+            case .tabs: return "App tabs"
+            case .rows: return "App rows"
+            }
+        }
+        /// One-line description shown below the picker in the settings.
+        var summary: String {
+            switch self {
+            case .grid: return "All windows side by side, most recently used first."
+            case .groups: return "Each app's windows in one frame · ← → windows, ↑ ↓ apps."
+            case .tabs: return "One tab per app, its windows in a drawer below · ← → apps, ↑ ↓ windows."
+            case .rows: return "One row per app with a filmstrip of its windows · ↑ ↓ apps, ← → windows."
+            }
+        }
+        /// Windows are grouped by app (everything except the classic grid).
+        var isGrouped: Bool { self != .grid }
+    }
+
     enum RestoreSize: String, CaseIterable, Identifiable {
         case previous, p50, p60, p70, p80
         var id: String { rawValue }
@@ -81,6 +106,7 @@ final class AppSettings: ObservableObject {
         static let dragToSnap = "dragToSnapEnabled"
         static let altTabEnabled = "altTabEnabled"
         static let altTabTrigger = "altTabTrigger"
+        static let altTabLayout = "altTabLayout"
         static let altTabMinimized = "altTabIncludeMinimized"
         static let altTabAllSpaces = "altTabAllDesktops"
         static let oldThumbnailSize = "altTabThumbnailSize"
@@ -113,6 +139,9 @@ final class AppSettings: ObservableObject {
     }
     @Published var altTabTrigger: AltTabTrigger {
         didSet { defaults.set(altTabTrigger.rawValue, forKey: Keys.altTabTrigger); onChange?() }
+    }
+    @Published var altTabLayout: AltTabLayout {
+        didSet { defaults.set(altTabLayout.rawValue, forKey: Keys.altTabLayout) } // read when the switcher opens
     }
     @Published var altTabAllSpaces: Bool {
         didSet { defaults.set(altTabAllSpaces, forKey: Keys.altTabAllSpaces) }
@@ -172,6 +201,7 @@ final class AppSettings: ObservableObject {
         dragToSnap = d.object(forKey: Keys.dragToSnap) as? Bool ?? true
         altTabEnabled = d.object(forKey: Keys.altTabEnabled) as? Bool ?? true
         altTabTrigger = AltTabTrigger(rawValue: d.string(forKey: Keys.altTabTrigger) ?? "") ?? .option
+        altTabLayout = AltTabLayout(rawValue: d.string(forKey: Keys.altTabLayout) ?? "") ?? .grid
         altTabIncludeMinimized = d.object(forKey: Keys.altTabMinimized) as? Bool ?? true
         altTabAllSpaces = d.object(forKey: Keys.altTabAllSpaces) as? Bool ?? true
         showMenuBarIcon = d.object(forKey: Keys.showMenuBarIcon) as? Bool ?? true

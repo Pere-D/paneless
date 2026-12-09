@@ -24,7 +24,8 @@ Paneless brings the window-management habits you know from Windows to macOS: sna
 - **Snap Layouts:** drag a window to the top middle of the screen and drop it on a layout, like on Windows 11.
 - **Snap Assist:** after snapping, pick your other windows to fill the rest of the screen.
 - **Keyboard shortcuts** for every position, all customizable.
-- **Alt-Tab with live previews** of every window, sorted by last use across all desktops, with keyboard or mouse.
+- **Alt-Tab with live previews** of every window, sorted by last use across all desktops, with keyboard or mouse. Pick a layout in **Settings → Alt-Tab → Layout** (with a live preview): the classic grid, app groups, app tabs or app rows. With many windows the previews shrink so the switcher always fits on the screen.
+  - Keys in the switcher: Tab / ⇧Tab go through all windows in every layout. Arrows: grid ← → ↑ ↓ move between previews; *App groups* ← → window, ↑ ↓ app; *App tabs* ← → app, ↑ ↓ window; *App rows* ↑ ↓ app, ← → window.
 - **Dock click to minimize:** click the active app's Dock icon to minimize it, click again to restore.
 - **Show Desktop** (like Win + D) minimizes everything and brings it back with one shortcut.
 - **Double-click a title bar** to maximize or make the window smaller again.
@@ -50,6 +51,8 @@ If you start Paneless directly from the disk image or your Downloads folder, it 
 <summary>Build from source</summary>
 
 Requires the Xcode Command Line Tools (`xcode-select --install`). Clone the repository and double-click **`build.command`** (or run `./build.command`). It compiles the app, installs it to `~/Applications` and launches it. To keep permissions across rebuilds, the first build creates a self-signed certificate in a separate keychain (`~/Library/Keychains/paneless-signing.keychain-db`); your login keychain isn't touched.
+
+To check the Alt-Tab layouts without holding the shortcut, run `Paneless.app/Contents/MacOS/Paneless --render-switcher <folder>`: it draws every layout and size with sample windows into PNG files (plus `manifest.json`) and quits.
 </details>
 
 ## Permissions

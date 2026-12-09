@@ -330,6 +330,16 @@ final class SwitcherModel: ObservableObject {
     @Published var iconSize: CGFloat = 28
     @Published var columns: Int = 1
     @Published var previewsUnavailable = false
+    /// Layout captured when the switcher opens, so a settings change mid-session can't mix layouts.
+    @Published var layout: AppSettings.AltTabLayout = .grid
+    /// Grouped layouts: the windows of each app as a contiguous range of `items` (empty for the grid).
+    @Published var groups: [Range<Int>] = []
+    /// Sizes of the current layout (see SwitcherGeometry); rebuilt by `applyLimits` / `updateGeometry`.
+    @Published var geometry = SwitcherGeometry()
+    /// App tab under the mouse (tabs layout), set by the controller's hit-testing.
+    @Published var hoveredGroup: Int? = nil
+    /// Room for the content on the current screen (panel size limit minus padding).
+    private(set) var contentLimit = SwitcherLimits(visibleSize: CGSize(width: 1440, height: 875)).content
     var onPick: ((Int) -> Void)?
 
     var rows: [[Int]] {
@@ -342,6 +352,121 @@ final class SwitcherModel: ObservableObject {
     func step(_ delta: Int) {
         guard !items.isEmpty else { return }
         selected = ((selected + delta) % items.count + items.count) % items.count
+    }
+
+    // MARK: Sizing
+
+    /// Sizes the content for a screen with this visible frame (same limits the panel is clamped to).
+    func applyLimits(visibleSize: CGSize) {
+        contentLimit = SwitcherLimits(visibleSize: visibleSize).content
+        updateGeometry()
+    }
+
+    /// Recomputes the layout sizes, e.g. after the window list, the preview size or the layout changed.
+    func updateGeometry() {
+        var limit = contentLimit
+        if previewsUnavailable { limit.height = max(0, limit.height - SwitcherGeometry.warningHeight) }
+        geometry = SwitcherGeometry.compute(layout: layout, itemCount: items.count,
+                                            groupCounts: layout.isGrouped ? groups.map { $0.count } : [],
+                                            tileWidth: tileWidth, iconSize: iconSize, limit: limit)
+        if columns != geometry.columns { columns = geometry.columns }
+    }
+
+    // MARK: Grouping by app
+
+    /// Index of the group (app) that contains the window at `index`.
+    func group(containing index: Int) -> Int? { groups.firstIndex { $0.contains(index) } }
+
+    var selectedGroup: Int? { group(containing: selected) }
+
+    /// Window indices of one group, limited to `items` (views stay safe even mid-update).
+    func indices(of group: Int) -> [Int] {
+        guard groups.indices.contains(group) else { return [] }
+        return groups[group].filter { $0 < items.count }
+    }
+
+    func appName(of group: Int) -> String {
+        indices(of: group).first.map { items[$0].appName } ?? ""
+    }
+
+    func appIcon(of group: Int) -> NSImage? {
+        for i in indices(of: group) { if let icon = items[i].icon { return icon } }
+        return nil
+    }
+
+    /// The app's icon colour for its frame in App groups / App rows (nil: neutral frame).
+    func appTint(of group: Int) -> NSColor? {
+        guard let icon = appIcon(of: group) else { return nil }
+        return AppTint.color(for: icon, key: appName(of: group))
+    }
+
+    /// Grouped layouts: reorders `items` app by app and rebuilds `groups`. Apps keep the order of their
+    /// most recently used window, windows keep their order inside the app, and the selection stays on
+    /// the same window. Running it again on a grouped list changes nothing.
+    func regroup() {
+        guard layout.isGrouped else {
+            if !groups.isEmpty { groups = [] }
+            return
+        }
+        let selectedID = selectedItem?.id
+        var order: [pid_t] = []
+        var byApp: [pid_t: [WindowInfo]] = [:]
+        for item in items {
+            if byApp[item.pid] == nil { order.append(item.pid) }
+            byApp[item.pid, default: []].append(item)
+        }
+        var ordered: [WindowInfo] = []
+        ordered.reserveCapacity(items.count)
+        var ranges: [Range<Int>] = []
+        for pid in order {
+            let windows = byApp[pid] ?? []
+            ranges.append(ordered.count ..< ordered.count + windows.count)
+            ordered.append(contentsOf: windows)
+        }
+        items = ordered
+        groups = ranges
+        if let selectedID, let i = items.firstIndex(where: { $0.id == selectedID }), i != selected {
+            selected = i
+        }
+    }
+
+    /// Adds a window found after opening (minimized): right after its app's other windows in the grouped
+    /// layouts, at the end in the grid. The selection stays on the same window. Call `regroup()` afterwards.
+    func insertLate(_ info: WindowInfo) {
+        let selectedID = selectedItem?.id
+        if layout.isGrouped, let last = items.lastIndex(where: { $0.pid == info.pid }) {
+            items.insert(info, at: last + 1)
+        } else {
+            items.append(info)
+        }
+        if let selectedID, let i = items.firstIndex(where: { $0.id == selectedID }), i != selected {
+            selected = i
+        }
+    }
+
+    /// Jumps to the first window of the previous / next app (wrapping).
+    func stepGroup(_ delta: Int) {
+        guard !groups.isEmpty else { step(delta); return }
+        let n = groups.count
+        let target = (((selectedGroup ?? 0) + delta) % n + n) % n
+        if !groups[target].isEmpty { selected = groups[target].lowerBound }
+    }
+
+    /// Previous / next window of the current app (wrapping inside the app).
+    func stepInGroup(_ delta: Int) {
+        guard let g = selectedGroup, !groups[g].isEmpty else { step(delta); return }
+        let range = groups[g]
+        let offset = selected - range.lowerBound
+        selected = range.lowerBound + ((offset + delta) % range.count + range.count) % range.count
+    }
+
+    /// Selects an app: its first window – or, with `keepingSelectionInside`, the current selection
+    /// if it already belongs to that app.
+    func selectGroup(_ group: Int, keepingSelectionInside keep: Bool) {
+        guard groups.indices.contains(group), !groups[group].isEmpty else { return }
+        let range = groups[group]
+        if keep && range.contains(selected) { return }
+        if selected != range.lowerBound { selected = range.lowerBound }
     }
 }
 
@@ -356,11 +481,25 @@ struct VisualEffectBackground: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
+/// What is drawn behind the switcher content.
+enum SwitcherChrome {
+    /// The real panel: HUD material blending with what is behind the window.
+    case hud
+    /// Inside a window (the settings preview).
+    case material
+    /// Transparent (the render harness draws its own backdrop; the HUD material can't be captured).
+    case transparent
+}
+
 @MainActor
 struct SwitcherView: View {
     @ObservedObject var model: SwitcherModel
+    var chrome: SwitcherChrome = .hud
+    /// Only the real panel reports its hit-test frames to the controller (previews must not overwrite them).
+    var reportsHitFrames = true
 
     var body: some View {
+        let live = reportsHitFrames
         VStack(spacing: 12) {
             if model.previewsUnavailable {
                 Button {
@@ -375,40 +514,101 @@ struct SwitcherView: View {
             }
             if model.items.isEmpty {
                 Text("No open windows").font(.headline).foregroundStyle(.secondary).padding(30)
-            }
-            ForEach(Array(model.rows.enumerated()), id: \.offset) { _, row in
-                HStack(spacing: 12) {
-                    ForEach(row, id: \.self) { idx in
-                        if idx < model.items.count { tile(idx) }
-                    }
+            } else {
+                switch model.layout {
+                case .grid:
+                    GridLayoutView(model: model)
+                case .groups:
+                    AppGroupsLayoutView(model: model)
+                case .tabs:
+                    AppTabsLayoutView(model: model)
+                case .rows:
+                    AppRowsLayoutView(model: model)
                 }
             }
         }
-        .padding(16)
-        .background(VisualEffectBackground())
+        .padding(SwitcherLimits.panelPadding)
+        .background(chromeBackground)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 1))
         .coordinateSpace(.named("switcher"))
         .onPreferenceChange(TileFrameKey.self) { frames in
+            guard live else { return }
             MainActor.assumeIsolated { AltTabController.shared.tileFrames = frames }
         }
     }
 
-    private func tile(_ idx: Int) -> some View {
-        let item = model.items[idx]
-        return WindowTile(item: item, thumbnail: model.thumbnails[item.id],
-                          width: model.tileWidth, selected: idx == model.selected, iconSize: model.iconSize)
-            .background(GeometryReader { g in
-                Color.clear.preference(key: TileFrameKey.self, value: [idx: g.frame(in: .named("switcher"))])
-            })
+    @ViewBuilder
+    private var chromeBackground: some View {
+        switch chrome {
+        case .hud: VisualEffectBackground()
+        case .material: Rectangle().fill(.regularMaterial)
+        case .transparent: Color.clear
+        }
     }
 }
 
-/// Frames of the switcher tiles (top-left based, in the switcher view) for mouse hit-testing.
+/// What the mouse can point at in the switcher.
+enum SwitcherHitTarget: Hashable {
+    /// A window preview (index into `items`): hover selects it, click switches to it.
+    case window(Int)
+    /// An app's frame (group header / row app column): click selects its first window without switching.
+    case group(Int)
+    /// An app tab: hover and click select that app without switching.
+    case tab(Int)
+
+    var isWindow: Bool {
+        if case .window = self { return true }
+        return false
+    }
+}
+
+/// Frames of the switcher's hit targets (top-left based, in the switcher view) for mouse hit-testing.
 struct TileFrameKey: PreferenceKey {
-    static var defaultValue: [Int: CGRect] { [:] }
-    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+    static var defaultValue: [SwitcherHitTarget: CGRect] { [:] }
+    static func reduce(value: inout [SwitcherHitTarget: CGRect], nextValue: () -> [SwitcherHitTarget: CGRect]) {
         value.merge(nextValue()) { $1 }
+    }
+}
+
+/// Visible area of a scrolling part of the switcher (in the switcher view). Hit targets inside it are
+/// clipped to it, so content scrolled out of view can't be hovered or clicked.
+private struct SwitcherHitClipKey: EnvironmentKey {
+    static let defaultValue: CGRect? = nil
+}
+
+extension EnvironmentValues {
+    var switcherHitClip: CGRect? {
+        get { self[SwitcherHitClipKey.self] }
+        set { self[SwitcherHitClipKey.self] = newValue }
+    }
+}
+
+/// Reports the view's frame as a hit target (see TileFrameKey); nil reports nothing.
+struct SwitcherHitTargetModifier: ViewModifier {
+    let target: SwitcherHitTarget?
+    @Environment(\.switcherHitClip) private var clip
+
+    init(target: SwitcherHitTarget?) {
+        self.target = target
+    }
+
+    func body(content: Content) -> some View {
+        content.background(GeometryReader { g in
+            Color.clear.preference(key: TileFrameKey.self, value: frames(in: g))
+        })
+    }
+
+    private func frames(in g: GeometryProxy) -> [SwitcherHitTarget: CGRect] {
+        guard let target else { return [:] }
+        let frame = g.frame(in: .named("switcher"))
+        return [target: clip.map { frame.intersection($0) } ?? frame]
+    }
+}
+
+extension View {
+    func switcherHitTarget(_ target: SwitcherHitTarget?) -> some View {
+        modifier(SwitcherHitTargetModifier(target: target))
     }
 }
 
@@ -420,6 +620,12 @@ struct WindowTile: View {
     let width: CGFloat
     let selected: Bool
     var iconSize: CGFloat = 20
+    /// The grouped Alt-Tab layouts show the app once per group instead of on every tile.
+    var showsIcon: Bool = true
+    var showsTitle: Bool = true
+    var padding: CGFloat = 8
+    /// Fixed height of the title row, so the Alt-Tab layouts know their exact size; nil = natural height.
+    var titleHeight: CGFloat? = nil
 
     var body: some View {
         let w = width
@@ -457,18 +663,20 @@ struct WindowTile: View {
                         .padding(4)
                 }
             }
-            HStack(spacing: 6) {
-                if let icon = item.icon {
-                    Image(nsImage: icon).resizable().frame(width: iconSize, height: iconSize)
+            if showsTitle {
+                HStack(spacing: 6) {
+                    if showsIcon, let icon = item.icon {
+                        Image(nsImage: icon).resizable().frame(width: iconSize, height: iconSize)
+                    }
+                    Text(item.displayTitle)
+                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                Text(item.displayTitle)
-                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                .frame(width: w, height: titleHeight)
             }
-            .frame(width: w)
         }
-        .padding(8)
+        .padding(padding)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(selected ? Color.accentColor.opacity(0.28) : Color.clear))
@@ -480,7 +688,24 @@ struct WindowTile: View {
 }
 
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    /// Called (once per run-loop turn) when the SwiftUI content asks for a different size.
+    var onSizeChange: (() -> Void)?
+    private var sizeChangePending = false
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        guard onSizeChange != nil, !sizeChangePending else { return }
+        sizeChangePending = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.sizeChangePending = false
+                self.onSizeChange?()
+            }
+        }
+    }
 }
 
 @MainActor
@@ -490,6 +715,8 @@ final class SwitcherPanel {
 
     var isVisible: Bool { panel?.isVisible ?? false }
     var frame: CGRect? { panel?.frame }
+    /// Debug (`--demo-switcher`): what the hosting view asks for.
+    var debugFittingSize: CGSize { hosting?.fittingSize ?? .zero }
 
     func show(model: SwitcherModel) {
         if panel == nil {
@@ -503,6 +730,16 @@ final class SwitcherPanel {
             p.hasShadow = true
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
             let h = FirstMouseHostingView(rootView: SwitcherView(model: model))
+            // The panel's size is set by fit() only: no min/max size constraints from the hosting view
+            // (a transient measurement once grew the panel off the bottom of the screen). When the content
+            // asks for another size, the panel is re-fitted and stays centred.
+            h.sizingOptions = [.intrinsicContentSize]
+            h.onSizeChange = { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isVisible else { return }
+                    self.fit()
+                }
+            }
             p.contentView = h
             panel = p
             hosting = h
@@ -514,9 +751,10 @@ final class SwitcherPanel {
     func fit() {
         guard let p = panel, let h = hosting else { return }
         h.layoutSubtreeIfNeeded()
-        let size = h.fittingSize
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
         guard let f = screen?.visibleFrame else { return }
+        // Never larger than the screen allows, whatever the content asks for (the layouts already fit).
+        let size = SwitcherLimits(visibleSize: f.size).clampPanel(h.fittingSize)
         p.setFrame(NSRect(x: (f.midX - size.width / 2).rounded(), y: (f.midY - size.height / 2).rounded(),
                           width: size.width, height: size.height), display: true)
     }
@@ -537,8 +775,8 @@ final class AltTabController {
     private(set) var active = false
     private var session = 0
     private var showWork: DispatchWorkItem?
-    /// Tile frames reported by the switcher view (see TileFrameKey).
-    var tileFrames: [Int: CGRect] = [:]
+    /// Hit-target frames reported by the switcher view (see TileFrameKey).
+    var tileFrames: [SwitcherHitTarget: CGRect] = [:]
     private var swallowMouseUp = false
     private var refreshTimer: Timer?
     private var firstCaptureDone = false
@@ -631,10 +869,7 @@ final class AltTabController {
             }
             switch keyCode {
             case kVK_Escape: cancel()
-            case kVK_LeftArrow: model.step(-1)
-            case kVK_RightArrow: model.step(1)
-            case kVK_UpArrow: model.step(-model.columns)
-            case kVK_DownArrow: model.step(model.columns)
+            case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow: arrowKey(keyCode)
             case kVK_Return, kVK_Space: commit()
             default: break
             }
@@ -645,17 +880,36 @@ final class AltTabController {
             if active && !triggerHeld { commit() }
             return false
         case .mouseMoved:
-            // Hovering a preview selects it.
-            if active, panel.isVisible, let idx = tileIndex(at: event.location), idx != model.selected {
-                model.selected = idx
+            // Hovering a preview selects it; hovering an app tab selects that app.
+            guard active, panel.isVisible else { return false }
+            var hoveredTab: Int? = nil
+            if let target = hitTarget(at: event.location) {
+                switch target {
+                case .window(let idx):
+                    if idx != model.selected { model.selected = idx }
+                case .tab(let g):
+                    hoveredTab = g
+                    model.selectGroup(g, keepingSelectionInside: true)
+                case .group:
+                    break // app headers only react to clicks
+                }
             }
+            if model.hoveredGroup != hoveredTab { model.hoveredGroup = hoveredTab }
             return false
         case .leftMouseDown:
             guard active else { return false }
-            if panel.isVisible, let idx = tileIndex(at: event.location) {
-                model.selected = idx
+            if panel.isVisible, let target = hitTarget(at: event.location) {
                 swallowMouseUp = true
-                commit()
+                switch target {
+                case .window(let idx):
+                    model.selected = idx
+                    commit()
+                case .group(let g):
+                    // Clicking an app's header only selects it; releasing the modifier switches.
+                    model.selectGroup(g, keepingSelectionInside: false)
+                case .tab(let g):
+                    model.selectGroup(g, keepingSelectionInside: true)
+                }
                 return true
             }
             cancel() // click outside the switcher
@@ -676,14 +930,31 @@ final class AltTabController {
         }
     }
 
+    /// Arrow keys depend on the layout captured when the switcher opened.
+    private func arrowKey(_ keyCode: Int) {
+        let horizontal = keyCode == kVK_LeftArrow || keyCode == kVK_RightArrow
+        let delta = (keyCode == kVK_RightArrow || keyCode == kVK_DownArrow) ? 1 : -1
+        switch model.layout {
+        case .grid:
+            model.step(horizontal ? delta : delta * model.columns)
+        case .groups: // ← → window, ↑ ↓ app
+            if horizontal { model.step(delta) } else { model.stepGroup(delta) }
+        case .tabs:   // ← → app, ↑ ↓ window of the open app
+            if horizontal { model.stepGroup(delta) } else { model.stepInGroup(delta) }
+        case .rows:   // ↑ ↓ app, ← → window of the app
+            if horizontal { model.stepInGroup(delta) } else { model.stepGroup(delta) }
+        }
+    }
+
     // MARK: Mouse & live resizing
 
-    /// Index of the preview under a global (top-left based) point.
-    private func tileIndex(at globalPoint: CGPoint) -> Int? {
+    /// What is under a global (top-left based) point. Window previews win over the app frames around them.
+    private func hitTarget(at globalPoint: CGPoint) -> SwitcherHitTarget? {
         guard let frame = panel.frame else { return nil }
         let cocoa = Geometry.axPoint(fromCocoa: globalPoint) // the flip works both ways
         let local = CGPoint(x: cocoa.x - frame.minX, y: frame.maxY - cocoa.y)
-        return tileFrames.first { $0.value.contains(local) }?.key
+        let hits = tileFrames.filter { $0.value.contains(local) }.map { $0.key }
+        return hits.first { $0.isWindow } ?? hits.first
     }
 
     /// "+" / "−" (main keyboard or keypad) while the switcher is open.
@@ -704,7 +975,7 @@ final class AltTabController {
         let settings = AppSettings.shared
         settings.thumbnailWidth = (settings.thumbnailWidth + delta).clamped(to: AppSettings.thumbnailWidthRange)
         model.tileWidth = settings.thumbnailWidth
-        updateColumns()
+        updateSizing()
         refit()
     }
 
@@ -723,12 +994,17 @@ final class AltTabController {
         let current = session
         active = true
 
+        model.layout = settings.altTabLayout
         model.tileWidth = settings.thumbnailWidth
         model.iconSize = settings.iconSize
         model.items = windows
         model.thumbnails = ThumbnailProvider.shared.cached(for: windows.map(\.id))
+        // The same window as always is selected first (picked from the most-recently-used order);
+        // grouping by app then only moves it, the selection follows.
         model.selected = windows.count > 1 ? (backwards ? windows.count - 1 : 1) : 0
-        updateColumns()
+        model.regroup()
+        model.hoveredGroup = nil
+        updateSizing()
 
         // Grab what every window shows right now (in parallel).
         firstCaptureDone = false
@@ -740,7 +1016,7 @@ final class AltTabController {
             let c = AltTabController.shared
             guard c.session == current else { return }
             c.firstCaptureDone = true
-            c.model.previewsUnavailable = ThumbnailProvider.shared.permissionDenied
+            c.setPreviewsUnavailable(ThumbnailProvider.shared.permissionDenied)
         })
 
         // Like Windows: a quick tap switches immediately without flashing the switcher.
@@ -771,7 +1047,8 @@ final class AltTabController {
                             let selectedID = c.model.selectedItem?.id
                             c.model.items.removeAll { ids.contains($0.id) }
                             c.model.selected = c.model.items.firstIndex { $0.id == selectedID } ?? min(c.model.selected, max(0, c.model.items.count - 1))
-                            c.updateColumns()
+                            c.model.regroup()
+                            c.updateSizing()
                             c.refit()
                             return
                         }
@@ -782,14 +1059,16 @@ final class AltTabController {
                                 c.model.items[i].isElsewhere = false
                                 c.model.items[i].axWindow = info.axWindow
                             } else {
-                                c.model.items.append(WindowInfo(id: info.id, pid: info.pid, appName: info.appName,
-                                                                title: info.title, frame: info.frame,
-                                                                icon: NSRunningApplication(processIdentifier: info.pid)?.icon,
-                                                                isMinimized: true, axWindow: info.axWindow))
+                                // Grouped layouts: next to the app's other windows (or as a new app at the end).
+                                c.model.insertLate(WindowInfo(id: info.id, pid: info.pid, appName: info.appName,
+                                                              title: info.title, frame: info.frame,
+                                                              icon: NSRunningApplication(processIdentifier: info.pid)?.icon,
+                                                              isMinimized: true, axWindow: info.axWindow))
                             }
                         }
+                        c.model.regroup()
                         if wasEmpty { c.model.selected = 0 }
-                        c.updateColumns()
+                        c.updateSizing()
                         c.refit()
                     }
                 }
@@ -828,7 +1107,7 @@ final class AltTabController {
                     c.model.thumbnails[id] = image
                 }, completion: {
                     guard c.session == current else { return }
-                    c.model.previewsUnavailable = ThumbnailProvider.shared.permissionDenied
+                    c.setPreviewsUnavailable(ThumbnailProvider.shared.permissionDenied)
                 })
             }
         }
@@ -839,18 +1118,59 @@ final class AltTabController {
         refreshTimer = nil
     }
 
-    private func updateColumns() {
+    /// Sizes the layout for the screen under the mouse (the one the panel appears on): previews shrink
+    /// when the content would not fit, the grid's columns follow (see SwitcherGeometry).
+    private func updateSizing() {
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
-        let available = (screen?.visibleFrame.width ?? 1440) * 0.92 - 32
-        let tileOuter = model.tileWidth + 16
-        let maxCols = max(1, Int((available + 12) / (tileOuter + 12)))
-        model.columns = max(1, min(model.items.count, maxCols))
+        model.applyLimits(visibleSize: screen?.visibleFrame.size ?? CGSize(width: 1440, height: 875))
+    }
+
+    /// The Screen Recording warning takes room above the content: resize when it appears or goes away.
+    private func setPreviewsUnavailable(_ unavailable: Bool) {
+        guard model.previewsUnavailable != unavailable else { return }
+        model.previewsUnavailable = unavailable
+        model.updateGeometry()
+        refit()
     }
 
     private func refit() {
         guard panel.isVisible else { return }
         DispatchQueue.main.async {
             MainActor.assumeIsolated { AltTabController.shared.panel.fit() }
+        }
+    }
+
+    // MARK: Debug
+
+    /// Debug (`Paneless --demo-switcher <seconds> <log file>`): opens the switcher with the real windows as
+    /// if the shortcut were held (no event tap), keeps it open and logs how it was laid out and placed.
+    func debugDemo(seconds: Double, logPath: String) {
+        open(backwards: false)
+        for delay in [1.5, max(2, seconds - 0.5)] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated { AltTabController.shared.debugWriteLog(to: logPath) }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { exit(0) }
+    }
+
+    private func debugWriteLog(to path: String) {
+        var lines = ["time: \(Date())",
+                     "layout: \(model.layout.rawValue)  items: \(model.items.count)  groups: \(model.groups.count)  tileWidth: \(model.tileWidth)  iconSize: \(model.iconSize)",
+                     "geometry: \(model.geometry)",
+                     "mouse: \(NSEvent.mouseLocation)"]
+        for s in NSScreen.screens {
+            lines.append("screen: frame \(s.frame)  visible \(s.visibleFrame)  scale \(s.backingScaleFactor)")
+        }
+        lines.append("panel visible: \(panel.isVisible)  frame: \(String(describing: panel.frame))")
+        lines.append("hosting fittingSize: \(panel.debugFittingSize)")
+        let text = lines.joined(separator: "\n") + "\n\n"
+        if let handle = FileHandle(forWritingAtPath: path) {
+            handle.seekToEndOfFile()
+            handle.write(Data(text.utf8))
+            handle.closeFile()
+        } else {
+            try? text.write(toFile: path, atomically: true, encoding: .utf8)
         }
     }
 
